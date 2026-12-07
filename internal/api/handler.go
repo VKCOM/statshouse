@@ -143,7 +143,7 @@ const (
 	QuerySelectTimeoutDefault = 55 * time.Second // TODO: querySelectTimeout must be longer than the longest normal query. And must be consistent with NGINX's or another reverse proxy's timeout
 	fastQueryTimeInterval     = (86400 + 3600) * 2
 
-	maxEntityHTTPBodySize     = 256 << 10
+	maxEntityHTTPBodySize     = 512 << 10
 	maxPromConfigHTTPBodySize = 500 * 1024
 
 	defaultCacheTTL = 1 * time.Second
