@@ -41,6 +41,35 @@ import (
 	"github.com/VKCOM/statshouse/internal/vkgo/build"
 )
 
+type metadataIDName struct {
+	ID   int32  `json:"id"`
+	Name string `json:"name"`
+}
+
+type metadataIDsDump struct {
+	Metrics  []metadataIDName `json:"metrics,omitempty"`
+	Mappings []metadataIDName `json:"mappings,omitempty"`
+}
+
+type metadataIDSelector struct {
+	ids  map[int32]struct{}
+	from int32
+	to   int32
+}
+
+const metadataDumpRequestTimeout = 30 * time.Second
+
+func (s metadataIDSelector) match(id int32) bool {
+	if id < s.from || id > s.to {
+		return false
+	}
+	if len(s.ids) == 0 {
+		return true
+	}
+	_, ok := s.ids[id]
+	return ok
+}
+
 func mainBenchmarks() int {
 	FakeBenchmarkMetricsPerSecond(argv.listenAddr)
 	return 0
@@ -195,7 +224,7 @@ func FakeBenchmarkMetricsPerSecond(listenAddr string) {
 	var recvMetric atomic.Int64
 	var recvMetric2 atomic.Int64
 
-	go func() { // printStats
+	go func() {   // printStats
 		for { // forever
 			time.Sleep(time.Second)
 			bad := wrongID.Load() + wrongTag1.Load() + parseErrors.Load() + validateErrors.Load() + mapError.Load()
@@ -987,6 +1016,297 @@ func massUpdateMetadata() int {
 	_, _ = fmt.Fprintf(os.Stderr, "Finished list of %d metrics, %d found of %d --max-updates\n", len(list), found, argv.maxUpdates)
 	// journal.Compare(journalCompact)
 	return 0
+}
+
+// dump_metadata_ids usage examples:
+// statshouse dump_metadata_ids <...> --what=all --output=metadata_ids.json
+// statshouse dump_metadata_ids <...> --what=metrics --print
+// statshouse dump_metadata_ids <...> --what=mappings [--id-from=1000] [--id-to=2000]
+// statshouse dump_metadata_ids <...> --what=mappings [--ids=42,77] --print
+// required options in <...> :
+// --metadata-net=unix --metadata-addr=<addr> --metadata-actor-id=<id>
+func dumpMetadataIDs() int {
+	includeMetrics, includeMappings, err := parseMetadataDumpWhat(argv.metadataDumpWhat)
+	if err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if argv.metadataDumpBatchSize <= 0 {
+		_, _ = fmt.Fprintln(os.Stderr, "batch-size must be > 0")
+		return 1
+	}
+	if argv.metadataDumpIDFrom < -(1<<31) || argv.metadataDumpIDFrom > (1<<31)-1 {
+		_, _ = fmt.Fprintf(os.Stderr, "id-from %d is out of int32 range\n", argv.metadataDumpIDFrom)
+		return 1
+	}
+	if argv.metadataDumpIDTo < -(1<<31) || argv.metadataDumpIDTo > (1<<31)-1 {
+		_, _ = fmt.Fprintf(os.Stderr, "id-to %d is out of int32 range\n", argv.metadataDumpIDTo)
+		return 1
+	}
+	selector, sortedIDs, err := parseMetadataIDSelector(argv.metadataDumpIDs, int32(argv.metadataDumpIDFrom), int32(argv.metadataDumpIDTo))
+	if err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+
+	client := tlmetadata.Client{
+		Client: rpc.NewClient(
+			rpc.ClientWithCryptoKey(readAESPwd()),
+			rpc.ClientWithTrustedSubnetGroups(argv.trustedSubnetGroupsFlag.GetOrDefault(rpc.SplitSubnetsString(build.TrustedSubnetGroups(""))))),
+		Network: argv.metadataNet,
+		Address: argv.metadataAddr,
+		ActorID: argv.metadataActorID,
+	}
+
+	result := metadataIDsDump{}
+	if includeMetrics {
+		metrics, err := getMetricIDNameList(&client, selector)
+		if err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "failed to collect metrics: %v\n", err)
+			return 1
+		}
+		if len(sortedIDs) > 0 {
+			reportMissingIDs("metric", filterIDsBySelector(sortedIDs, selector), metrics)
+		}
+		result.Metrics = metrics
+	}
+	if includeMappings {
+		mappings, err := getMappingIDNameList(&client, selector, sortedIDs, argv.metadataDumpBatchSize)
+		if err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "failed to collect mappings: %v\n", err)
+			return 1
+		}
+		if len(sortedIDs) > 0 {
+			reportMissingIDs("mapping", filterIDsBySelector(sortedIDs, selector), mappings)
+		}
+		result.Mappings = mappings
+	}
+
+	payload, err := json.MarshalIndent(result, "", "  ")
+	if err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "failed to serialize result: %v\n", err)
+		return 1
+	}
+	payload = append(payload, '\n')
+
+	if argv.metadataDumpPrint {
+		if _, err = os.Stdout.Write(payload); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "failed to write result to stdout: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+	if strings.TrimSpace(argv.metadataDumpOutput) == "" {
+		argv.metadataDumpOutput = "metadata_ids.json"
+	}
+
+	if err = os.WriteFile(argv.metadataDumpOutput, payload, 0o644); err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "failed to write result file %q: %v\n", argv.metadataDumpOutput, err)
+		return 1
+	}
+	log.Printf("saved metadata id/name dump to %q (metrics=%d, mappings=%d)", argv.metadataDumpOutput, len(result.Metrics), len(result.Mappings))
+	return 0
+}
+
+func parseMetadataDumpWhat(s string) (bool, bool, error) {
+	normalized := strings.ToLower(strings.TrimSpace(s))
+	switch normalized {
+	case "", "all", "both":
+		return true, true, nil
+	case "metric", "metrics":
+		return true, false, nil
+	case "mapping", "mappings":
+		return false, true, nil
+	default:
+		return false, false, fmt.Errorf("unsupported --what %q (expected one of: all, metrics, mappings)", s)
+	}
+}
+
+func parseMetadataIDSelector(idsCSV string, from int32, to int32) (metadataIDSelector, []int32, error) {
+	if from > to {
+		return metadataIDSelector{}, nil, fmt.Errorf("invalid id range: id-from (%d) is greater than id-to (%d)", from, to)
+	}
+	ids, err := parseIDList(idsCSV)
+	if err != nil {
+		return metadataIDSelector{}, nil, err
+	}
+	idSet := make(map[int32]struct{}, len(ids))
+	for _, id := range ids {
+		idSet[id] = struct{}{}
+	}
+	return metadataIDSelector{ids: idSet, from: from, to: to}, ids, nil
+}
+
+func parseIDList(idsCSV string) ([]int32, error) {
+	if strings.TrimSpace(idsCSV) == "" {
+		return nil, nil
+	}
+	parts := strings.Split(idsCSV, ",")
+	ids := make([]int32, 0, len(parts))
+	unique := make(map[int32]struct{}, len(parts))
+	for _, raw := range parts {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return nil, fmt.Errorf("invalid --ids value %q: empty id entry", idsCSV)
+		}
+		parsed, err := strconv.ParseInt(trimmed, 10, 32)
+		if err != nil {
+			return nil, fmt.Errorf("invalid id %q in --ids: %w", trimmed, err)
+		}
+		id := int32(parsed)
+		if _, exists := unique[id]; exists {
+			continue
+		}
+		unique[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return ids, nil
+}
+
+func getMetricIDNameList(client *tlmetadata.Client, selector metadataIDSelector) ([]metadataIDName, error) {
+	loader := metajournal.NewMetricMetaLoader(client, metajournal.DefaultMetaTimeout)
+	storage := metajournal.MakeMetricsStorage(nil)
+	lastVersion := int64(0)
+
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), metadataDumpRequestTimeout)
+		events, currentVersion, err := loader.LoadJournal(ctx, lastVersion, true)
+		cancel()
+		if err != nil {
+			return nil, err
+		}
+		if len(events) == 0 {
+			break
+		}
+		storage.ApplyEvent(events)
+		if currentVersion <= lastVersion {
+			break
+		}
+		lastVersion = currentVersion
+	}
+
+	metricsByID := make(map[int32]string)
+	for _, metric := range storage.GetMetaMetricList(true) {
+		if !selector.match(metric.MetricID) {
+			continue
+		}
+		metricsByID[metric.MetricID] = metric.Name
+	}
+	for metricID, metric := range format.BuiltinMetrics {
+		if !selector.match(metricID) {
+			continue
+		}
+		if _, exists := metricsByID[metricID]; exists {
+			continue
+		}
+		metricsByID[metricID] = metric.Name
+	}
+
+	res := make([]metadataIDName, 0, len(metricsByID))
+	for metricID, metricName := range metricsByID {
+		res = append(res, metadataIDName{ID: metricID, Name: metricName})
+	}
+	slices.SortFunc(res, func(a, b metadataIDName) int {
+		return cmp.Compare(a.ID, b.ID)
+	})
+	return res, nil
+}
+
+func getMappingIDNameList(client *tlmetadata.Client, selector metadataIDSelector, sortedIDs []int32, batchSize int) ([]metadataIDName, error) {
+	if len(sortedIDs) > 0 {
+		res := make([]metadataIDName, 0, len(sortedIDs))
+		for _, mappingID := range sortedIDs {
+			if !selector.match(mappingID) {
+				continue
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), metadataDumpRequestTimeout)
+			req := tlmetadata.GetInvertMapping{Id: mappingID}
+			resp := tlmetadata.GetInvertMappingResponse{}
+			err := client.GetInvertMapping(ctx, req, nil, &resp)
+			cancel()
+			if err != nil {
+				return nil, fmt.Errorf("getInvertMapping(%d): %w", mappingID, err)
+			}
+			if r, ok := resp.AsGetInvertMappingResponse(); ok {
+				res = append(res, metadataIDName{ID: mappingID, Name: r.Key})
+			}
+		}
+		return res, nil
+	}
+
+	cursor := selector.from
+	if cursor != -(1 << 31) {
+		cursor--
+	}
+
+	res := make([]metadataIDName, 0)
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), metadataDumpRequestTimeout)
+		req := tlmetadata.GetNewMappings{From: cursor, Limit: int32(batchSize)}
+		req.SetReturnIfEmpty(true)
+		resp := tlmetadata.GetNewMappingsResponse{}
+		err := client.GetNewMappings(ctx, req, nil, &resp)
+		cancel()
+		if err != nil {
+			return nil, fmt.Errorf("getNewMappings(from=%d, limit=%d): %w", cursor, batchSize, err)
+		}
+		if len(resp.Pairs) == 0 {
+			break
+		}
+
+		stop := false
+		for _, pair := range resp.Pairs {
+			if pair.Value > selector.to {
+				stop = true
+				break
+			}
+			if !selector.match(pair.Value) {
+				continue
+			}
+			res = append(res, metadataIDName{ID: pair.Value, Name: pair.Str})
+		}
+		if stop {
+			break
+		}
+
+		nextCursor := resp.Pairs[len(resp.Pairs)-1].Value
+		if nextCursor <= cursor {
+			break
+		}
+		cursor = nextCursor
+		if cursor >= selector.to {
+			break
+		}
+	}
+
+	return res, nil
+}
+
+func filterIDsBySelector(ids []int32, selector metadataIDSelector) []int32 {
+	if len(ids) == 0 {
+		return nil
+	}
+	filtered := make([]int32, 0, len(ids))
+	for _, id := range ids {
+		if selector.match(id) {
+			filtered = append(filtered, id)
+		}
+	}
+	return filtered
+}
+
+func reportMissingIDs(kind string, requested []int32, found []metadataIDName) {
+	foundSet := make(map[int32]struct{}, len(found))
+	for _, item := range found {
+		foundSet[item.ID] = struct{}{}
+	}
+	for _, id := range requested {
+		if _, ok := foundSet[id]; ok {
+			continue
+		}
+		_, _ = fmt.Fprintf(os.Stderr, "warning: %s id %d not found\n", kind, id)
+	}
 }
 
 func clearMappingDeletionCandidates() int {
