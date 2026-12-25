@@ -34,6 +34,9 @@ build-main-daemons: build-sh build-sh-api build-sh-metadata build-sh-balancer bu
 build-sh:
 	CGO_ENABLED=0 go build -ldflags "$(COMMON_LDFLAGS)" -buildvcs=false -o target/statshouse ./cmd/statshouse
 
+build-sh-cross:
+	CGO_ENABLED=0 CC="zig cc -target x86_64-linux-musl" GOOS=linux GOARCH=amd64 go build -ldflags "$(COMMON_LDFLAGS)" -buildvcs=false -o target/statshouse ./cmd/statshouse
+
 build-sh-api:
 	rm -rf cmd/statshouse-api/build || true # remove old dir from previous builds
 	CGO_ENABLED=0 go build -tags embed -ldflags "$(COMMON_LDFLAGS)" -buildvcs=false -o target/statshouse-api ./cmd/statshouse-api
