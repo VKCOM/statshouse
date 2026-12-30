@@ -87,6 +87,15 @@ var argv struct {
 	deleteMappingsBatchSize int64
 	deleteMappingsLimit     int64
 
+	// dump metadata ids
+	metadataDumpWhat      string
+	metadataDumpOutput    string
+	metadataDumpPrint     bool
+	metadataDumpIDs       string
+	metadataDumpIDFrom    int
+	metadataDumpIDTo      int
+	metadataDumpBatchSize int
+
 	// publish_tag_drafts mode
 	maxUpdates int
 	dryRun     bool
@@ -565,6 +574,7 @@ func parseCommandLine() (int, error) {
 		fmt.Fprintf(os.Stderr, "statshouse simple_fsync <options>      simple SSD benchmark\n")
 		fmt.Fprintf(os.Stderr, "statshouse tlclient.api <options>      test API\n")
 		fmt.Fprintf(os.Stderr, "statshouse benchmark <options>         some benchmarks\n")
+		fmt.Fprintf(os.Stderr, "statshouse dump_metadata_ids <options> dump metric/mapping id+name info from metadata\n")
 		return 0, nil
 	}
 
@@ -751,6 +761,21 @@ func parseCommandLine() (int, error) {
 		flag.Int64Var(&argv.deleteMappingsLimit, "delete-mappings-limit", 500, "")
 		build.FlagParseShowVersionHelp()
 		return clearMappingDeletionCandidates(), nil
+	case "dump_metadata_ids":
+		flag.Int64Var(&argv.metadataActorID, "metadata-actor-id", 0, "")
+		flag.StringVar(&argv.aesPwdFile, "aes-pwd-file", "", "path to AES password file, will try to read "+defaultPathToPwd+" if not set")
+		flag.StringVar(&argv.metadataAddr, "metadata-addr", "127.0.0.1:2442", "")
+		flag.StringVar(&argv.metadataNet, "metadata-net", "tcp4", "")
+		flag.StringVar(&argv.metadataDumpWhat, "what", "all", "what to dump: all, metrics, mappings")
+		flag.StringVar(&argv.metadataDumpOutput, "output", "metadata_ids.json", "output file path")
+		flag.BoolVar(&argv.metadataDumpPrint, "print", false, "print result to stdout instead of writing file")
+		flag.StringVar(&argv.metadataDumpIDs, "ids", "", "comma-separated list of ids to include")
+		flag.IntVar(&argv.metadataDumpIDFrom, "id-from", -1<<31, "inclusive lower id bound")
+		flag.IntVar(&argv.metadataDumpIDTo, "id-to", 1<<31-1, "inclusive upper id bound")
+		flag.IntVar(&argv.metadataDumpBatchSize, "batch-size", 10000, "batch size for metadata requests")
+		argv.trustedSubnetGroupsFlag.Bind(flag.CommandLine)
+		build.FlagParseShowVersionHelp()
+		return dumpMetadataIDs(), nil
 	case "simple_fsync":
 		return mainSimpleFSyncTest(), nil
 	case "benchmark":
